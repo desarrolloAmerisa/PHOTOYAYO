@@ -7,7 +7,9 @@ Estructura:
     {id}/
       lut.cube
 
-Se aplican solo al disparar la foto (no en el preview en vivo).
+Al disparar la foto se aplica el LUT exacto (apply_lut_bgr).
+En la vista en vivo se usa una versión rápida (tabla precalculada de
+64x64x64 colores, ver apply_preview) para que no se trabe el video.
 """
 
 from __future__ import annotations
@@ -106,10 +108,32 @@ def apply_lut_bgr(img_bgr: np.ndarray, lut: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
 
 
+PREVIEW_STEPS = 64  # niveles por canal de la tabla rápida para la vista en vivo
+
+
+def build_preview_table(lut: np.ndarray) -> np.ndarray:
+    """Precalcula el LUT para 64x64x64 colores → tabla (64^3, 3) BGR uint8.
+    Se hace una vez por filtro; después cada cuadro en vivo es solo una búsqueda."""
+    s = PREVIEW_STEPS
+    levels = np.round(np.arange(s) * 255.0 / (s - 1)).astype(np.uint8)
+    b, g, r = np.meshgrid(levels, levels, levels, indexing="ij")
+    grid = np.stack([b, g, r], axis=-1).reshape(1, -1, 3)   # imagen BGR de 1 x 262144
+    return apply_lut_bgr(grid, lut).reshape(-1, 3)
+
+
+def apply_preview_table(img_bgr: np.ndarray, table: np.ndarray) -> np.ndarray:
+    """Aplica la tabla rápida a una imagen BGR uint8 (solo para la vista en vivo)."""
+    # >>2 cuantiza a 6 bits; índice = B<<12 | G<<6 | R  (tabla en orden B,G,R)
+    q = (img_bgr >> 2).astype(np.int32, copy=False)
+    idx = (q[..., 0] << 12) | (q[..., 1] << 6) | q[..., 2]
+    return table[idx]
+
+
 class FiltersManager:
     def __init__(self):
         self.filters: dict = {}
         self._lut_cache: dict[str, np.ndarray] = {}
+        self._preview_cache: dict[str, np.ndarray] = {}
         FILTERS_ROOT.mkdir(exist_ok=True)
         self._load()
 
@@ -193,6 +217,7 @@ class FiltersManager:
             f["size"] = int(lut.shape[0])
             f["hasCube"] = True
             self._lut_cache[fid] = lut
+            self._preview_cache.pop(fid, None)
         self._save()
         return f, None
 
@@ -202,6 +227,7 @@ class FiltersManager:
         shutil.rmtree(self._dir(fid), ignore_errors=True)
         del self.filters[fid]
         self._lut_cache.pop(fid, None)
+        self._preview_cache.pop(fid, None)
         self._save()
         return True
 
@@ -228,3 +254,20 @@ class FiltersManager:
         if lut is None:
             return img_bgr
         return apply_lut_bgr(img_bgr, lut)
+
+    def apply_preview(self, img_bgr: np.ndarray, fid: str | None) -> np.ndarray:
+        """Versión rápida del filtro para la vista en vivo (no para la foto final)."""
+        if not fid or img_bgr is None:
+            return img_bgr
+        table = self._preview_cache.get(fid)
+        if table is None:
+            lut = self.get_lut(fid)
+            if lut is None:
+                return img_bgr
+            try:
+                table = build_preview_table(lut)
+            except Exception as exc:
+                print(f"[FILTER] No se pudo preparar vista previa {fid}: {exc}")
+                return img_bgr
+            self._preview_cache[fid] = table
+        return apply_preview_table(img_bgr, table)

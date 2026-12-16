@@ -56,6 +56,7 @@ export default function LiveMonitor({
   onStartSession,
   onStartTestSession,
   onCancelSession,
+  onDeletePhoto,
   onCancelPrint,
 }) {
   const { t, isDark } = useTheme()
@@ -74,6 +75,7 @@ export default function LiveMonitor({
   const canStart = !!activeId && (appState === 'idle' || appState === 'mirror' || appState === 'waiting')
   const canTest = !!activeId && (appState === 'idle' || appState === 'mirror')
   const isWaiting = appState === 'waiting'
+  const canDeletePhotos = isWaiting && captureMode === 'manual' && !!onDeletePhoto
   const meta = STATE_META[appState] || STATE_META.idle
   const slots = Math.max(1, totalPhotos || 3)
   const modeLocked = sessionActive
@@ -378,18 +380,37 @@ export default function LiveMonitor({
       <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
         <div className={`px-4 py-3 border-b ${t.border} flex-shrink-0`}>
           <p className={`text-[10px] uppercase tracking-widest font-bold ${t.textFaint}`}>Sesión actual</p>
+          {canDeletePhotos && takenPhotos.some(Boolean) && (
+            <p className={`text-[10px] mt-1 ${t.textFaint}`}>
+              Manual: toca ✕ para borrar una foto y repetirla
+            </p>
+          )}
           <div className="mt-3 flex items-end gap-2 overflow-x-auto pb-1">
             {Array.from({ length: slots }).map((_, i) => (
               <div
                 key={i}
-                className={`h-28 w-20 flex-shrink-0 rounded-lg overflow-hidden border ${t.borderMed} ${t.bgCard}`}
+                className={`relative h-28 w-20 flex-shrink-0 rounded-lg overflow-hidden border ${t.borderMed} ${t.bgCard}`}
               >
                 {takenPhotos[i] ? (
-                  <img
-                    src={`data:image/jpeg;base64,${takenPhotos[i]}`}
-                    alt={`Foto ${i + 1}`}
-                    className="w-full h-full object-cover"
-                  />
+                  <>
+                    <img
+                      src={`data:image/jpeg;base64,${takenPhotos[i]}`}
+                      alt={`Foto ${i + 1}`}
+                      className="w-full h-full object-cover"
+                    />
+                    {canDeletePhotos && (
+                      <button
+                        type="button"
+                        onClick={() => onDeletePhoto?.(i)}
+                        className="absolute top-1 right-1 w-6 h-6 rounded-md bg-black/75 text-white
+                                   text-xs font-black leading-none hover:bg-red-600 transition-colors"
+                        title={`Eliminar foto ${i + 1}`}
+                        aria-label={`Eliminar foto ${i + 1}`}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </>
                 ) : (
                   <div className={`w-full h-full flex items-center justify-center text-xs ${t.textUltra}`}>
                     {i + 1}
@@ -580,7 +601,7 @@ export default function LiveMonitor({
                     <li>Elige <span className={t.text}>Automático</span> o <span className={t.text}>Manual</span> (solo antes de empezar).</li>
                     <li>Pulsa <span className={t.text}>Sesión real</span> o <kbd className="px-1 rounded bg-white/10 text-xs">Espacio</kbd>.</li>
                     <li>En automático la cabina toma todas las fotos sola.</li>
-                    <li>En manual: cuenta fija de 3 s → foto → espera → <kbd className="px-1 rounded bg-white/10 text-xs">Espacio</kbd> otra vez, hasta completar. El temporizador del evento solo aplica en Automático.</li>
+                    <li>En manual: cuenta fija de 3 s → foto → espera → <kbd className="px-1 rounded bg-white/10 text-xs">Espacio</kbd> otra vez, hasta completar. En Admin → En vivo puedes borrar una foto con ✕ (o <kbd className="px-1 rounded bg-white/10 text-xs">Backspace</kbd> la última) y repetirla. El temporizador del evento solo aplica en Automático.</li>
                     <li>Al final ves la tira; en sesión real se imprime y se sube al ingest si hay URL.</li>
                   </ol>
                 </section>

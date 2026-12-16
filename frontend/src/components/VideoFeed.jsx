@@ -6,7 +6,7 @@ import { motion } from 'framer-motion'
  * El elemento <img> se actualiza directamente via ref (sin pasar por React state)
  * para no re-renderizar el árbol 30 veces por segundo.
  */
-const VideoFeed = forwardRef(function VideoFeed({ flash, blur, contain }, imgRef) {
+const VideoFeed = forwardRef(function VideoFeed({ flash, blur, contain, guideAspect }, imgRef) {
   return (
     <div className="absolute inset-0 bg-black flex items-center justify-center">
       {/* Feed */}
@@ -24,6 +24,21 @@ const VideoFeed = forwardRef(function VideoFeed({ flash, blur, contain }, imgRef
         animate={{ filter: blur ? 'blur(10px) brightness(0.6)' : 'blur(0px) brightness(1)' }}
         transition={{ duration: 0.5, ease: 'easeInOut' }}
       />
+
+      {/* Guía de recorte 1:1 (Polaroid): oscurece lo que queda fuera de la foto */}
+      {guideAspect ? (
+        <div
+          className="absolute pointer-events-none"
+          style={{
+            top: '50%', left: '50%',
+            height: '100%', maxWidth: '100%',
+            aspectRatio: String(guideAspect),
+            transform: 'translate(-50%, -50%)',
+            boxShadow: '0 0 0 9999px rgba(0,0,0,0.6)',
+            border: '2px solid rgba(255,255,255,0.7)',
+          }}
+        />
+      ) : null}
 
       {/* Flash blanco al capturar */}
       <motion.div

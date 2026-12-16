@@ -8,6 +8,7 @@ import PrintConfig  from './components/admin/PrintConfig'
 import TemplateList from './components/admin/TemplateList'
 import TemplateEditor from './components/admin/TemplateEditor'
 import LiveMonitor  from './components/admin/LiveMonitor'
+import PolaroidUpload from './components/admin/PolaroidUpload'
 import { ThemeProvider, useTheme } from './ThemeContext'
 import DebugPanel  from './components/DebugPanel'
 import { useWebSocket } from './hooks/useWebSocket'
@@ -169,6 +170,12 @@ function AdminAppInner() {
       if (msg.photo) setLivePhotos(prev => [...prev, msg.photo])
       if (msg.test !== undefined) setTestSession(!!msg.test)
     }
+    if (msg.type === 'photos_updated') {
+      setLivePhotoCount(msg.photoCount ?? 0)
+      setLivePhotos(Array.isArray(msg.photos) ? msg.photos : [])
+      if (msg.totalPhotos !== undefined) setLiveTotalPhotos(msg.totalPhotos)
+      if (msg.test !== undefined) setTestSession(!!msg.test)
+    }
     if (msg.type === 'strip') {
       setLiveStrip(msg.data)
       if (msg.session !== undefined) setLiveSession(msg.session)
@@ -243,6 +250,10 @@ function AdminAppInner() {
     // Siempre enviar: el backend decide si hay sesión activa (waiting/manual incluido)
     sendWs({ type: 'cancel_session' })
   }
+  const deletePhoto = (index) => {
+    if (captureMode !== 'manual' || dbState !== 'waiting') return
+    sendWs({ type: 'delete_photo', index })
+  }
   const setCaptureModeRemote = (mode) => {
     if (dbState !== 'idle' && dbState !== 'mirror') return
     sendWs({ type: 'set_capture_mode', mode })
@@ -289,11 +300,18 @@ function AdminAppInner() {
         if (['countdown', 'taking', 'waiting', 'preview'].includes(dbState)) {
           sendWs({ type: 'cancel_session' })
         }
+        return
+      }
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        if (captureMode === 'manual' && dbState === 'waiting' && livePhotoCount > 0) {
+          e.preventDefault()
+          sendWs({ type: 'delete_photo', index: livePhotoCount - 1 })
+        }
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [dbState, sendWs])
+  }, [dbState, sendWs, captureMode, livePhotoCount])
 
   // ── Cargar eventos al montar ──────────────────────────────────────────────
   const fetchEvents = useCallback(async () => {
@@ -483,6 +501,7 @@ function AdminAppInner() {
               { id: 'live',      label: '📡 En vivo'    },
               { id: 'events',    label: '📋 Eventos'    },
               { id: 'hardware',  label: '⚙️ Hardware'   },
+              { id: 'polaroid',  label: '🖼️ Polaroid'  },
               { id: 'print',     label: '🖨️ Impresión' },
               { id: 'templates', label: '📐 Plantillas' },
               { id: 'filters',   label: '🎨 Filtros'    },
@@ -536,6 +555,7 @@ function AdminAppInner() {
                       }
                     }}
                     onCancelSession={cancelSession}
+                    onDeletePhoto={deletePhoto}
                     onCancelPrint={cancelPrint}
                   />
                 </motion.div>
@@ -598,6 +618,17 @@ function AdminAppInner() {
                       ...(data.printer !== undefined ? { printer: data.printer } : {}),
                     }))}
                   />
+                </motion.div>
+              ) : activeTab === 'polaroid' ? (
+                <motion.div
+                  key="polaroid-tab"
+                  className="flex-1 overflow-y-auto p-6"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.15 }}
+                >
+                  <PolaroidUpload />
                 </motion.div>
               ) : activeTab === 'print' ? (
                 <motion.div

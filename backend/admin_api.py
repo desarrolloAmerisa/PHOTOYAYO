@@ -422,6 +422,8 @@ def make_admin_app(
     on_focus_apply=None,
     on_camera_settings_dialog=None,
     fm=None,
+    on_polaroid=None,
+    active_event_fn=None,
 ) -> web.Application:
     """Construye la aplicación aiohttp para el panel de administración.
 
@@ -433,6 +435,7 @@ def make_admin_app(
     on_settings_save — callable() que persiste settings_ref a disco.
     on_focus_apply   — coroutine() reaplica autofocus/focus en la cámara abierta.
     on_camera_settings_dialog — coroutine() abre el panel nativo DirectShow.
+    active_event_fn  — callable() → evento enriquecido para UI (p. ej. guideAspect).
     """
     if settings_ref is None:
         settings_ref = {}
@@ -440,7 +443,10 @@ def make_admin_app(
     async def _notify_event_change():
         if broadcast_fn is None:
             return
-        active = em.get_active()
+        try:
+            active = active_event_fn() if active_event_fn else em.get_active()
+        except Exception:
+            active = em.get_active()
         try:
             await broadcast_fn({
                 "type":        "active_event",
@@ -1100,7 +1106,7 @@ def make_admin_app(
 
     # ── Routing ───────────────────────────────────────────────────────────────
     # client_max_size alto: .cube / plantillas / fotos pueden pasar de 1 MB
-    app = web.Application(client_max_size=MAX_UPLOAD)
+    app = web.Application(client_max_size=max(MAX_UPLOAD, 100 * 1024 * 1024))
     app.router.add_route("OPTIONS", "/{path_info:.*}",          handle_options)
     app.router.add_get(    "/api/events",                        get_events)
     app.router.add_post(   "/api/events",                        create_event)
@@ -1215,6 +1221,45 @@ def make_admin_app(
     app.router.add_put(    "/api/filters/{id}",                  update_filter)
     app.router.add_delete( "/api/filters/{id}",                  delete_filter)
     app.router.add_get(    "/api/filters/{id}/cube",             download_filter_cube)
+
+    # ── Polaroid: foto subida a mano -> recorte -> plantilla del evento ───────
+    async def post_polaroid(request):
+        if on_polaroid is None:
+            return _err("Función no disponible", 503)
+        try:
+            reader = await request.multipart()
+        except Exception:
+            return _err("Se esperaba multipart (eventId + crop + file)")
+        event_id = None
+        crop = {}
+        data = b""
+        while True:
+            field = await reader.next()
+            if field is None:
+                break
+            if field.name == "eventId":
+                event_id = (await field.text()).strip()
+            elif field.name == "crop":
+                try:
+                    crop = json.loads(await field.text())
+                except Exception:
+                    return _err("Recorte inválido")
+            elif field.name == "file":
+                data = await field.read(decode=False)
+        if not data:
+            return _err("No llegó ninguna foto")
+        event_id = event_id or em.active_id
+        if not event_id:
+            return _err("Elige un evento")
+        try:
+            res = await on_polaroid(data, event_id, crop)
+        except Exception as exc:
+            return _err(f"No se pudo procesar la foto: {exc}", 500)
+        if res.get("error"):
+            return _err(res["error"])
+        return _ok(res)
+
+    app.router.add_post(   "/api/polaroid",                      post_polaroid)
     return app
 
 
@@ -1228,13 +1273,15 @@ async def start_admin_server(
     on_focus_apply=None,
     on_camera_settings_dialog=None,
     fm=None,
+    on_polaroid=None,
+    active_event_fn=None,
 ) -> web.AppRunner:
     runner = web.AppRunner(
         make_admin_app(
             em, tm, broadcast_fn, settings_ref,
             on_camera_change, on_settings_save,
             on_focus_apply, on_camera_settings_dialog,
-            fm,
+            fm, on_polaroid, active_event_fn,
         )
     )
     await runner.setup()

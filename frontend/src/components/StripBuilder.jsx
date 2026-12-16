@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 /**
  * Muestra la tira construyéndose slot por slot mientras se toman las fotos.
  * Aparece superpuesto a la derecha durante el estado "taking".
+ * Solo visual en la cabina (borrar fotos se hace desde el Admin).
  */
 export default function StripBuilder({ photos, totalPhotos }) {
   return (

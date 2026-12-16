@@ -119,6 +119,13 @@ export default function App() {
         flashTimer.current = setTimeout(() => setFlash(false), 280)
         break
 
+      case 'photos_updated':
+        setPhotoCount(msg.photoCount ?? 0)
+        setTakenPhotos(Array.isArray(msg.photos) ? msg.photos : [])
+        if (msg.totalPhotos !== undefined) setTotalPhotos(msg.totalPhotos)
+        if (msg.test !== undefined) setTestSession(!!msg.test)
+        break
+
       case 'strip':
         setStrip(msg.data)
         if (msg.test !== undefined) setTestSession(!!msg.test)
@@ -203,7 +210,7 @@ export default function App() {
       style={{ outline: 'none' }}
     >
       {/* ── Video feed ─────────────────────────────────────────────────── */}
-      <VideoFeed ref={imgRef} flash={flash} blur={appState === 'idle'} contain={!!activeEvent} />
+      <VideoFeed ref={imgRef} flash={flash} blur={appState === 'idle'} contain={!!activeEvent} guideAspect={activeEvent?.guideAspect} />
 
       {/* ── Sin evento activo ────────────────────────────────── */}
       <AnimatePresence>

@@ -16,6 +16,7 @@ Mensajes  ←  cliente:
   start_session   { test?: bool }  — idle/mirror inicia; waiting (manual) reanuda
   set_capture_mode { mode: "auto"|"manual" }  — solo fuera de sesión
   cancel_session  — cancela sesión en curso y borra fotos/tira locales
+  delete_photo    { index: int }  — solo manual + waiting; quita una foto (0-based)
   quit
 """
 
@@ -64,8 +65,9 @@ MANUAL_COUNTDOWN_SECS = 3
 PREVIEW_SECS   = 8
 PALM_HOLD_SECS = 0.6
 FLASH_SECS     = 0.25
-STREAM_W       = 960
-JPEG_Q         = 75
+STREAM_W       = 1280
+JPEG_Q         = 85
+DETECT_W       = 640   # ancho de la copia que revisa el detector de manos
 STRIP_W        = 800
 STRIP_BORDER   = 20
 
@@ -121,12 +123,24 @@ def save_settings(settings: dict):
 
 def configure_capture(cap, settings: dict) -> None:
     """Resolución, FPS y enfoque sobre un VideoCapture ya abierto (DirectShow)."""
+    # MJPG primero: la cámara manda la imagen comprimida por USB (ligera)
+    # y así puede dar 720p a 30/60 FPS en lugar de ir entrecortada.
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH,  1280)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-    cap.set(cv2.CAP_PROP_FPS,          30)
+    # Pide 60 FPS; si la cámara no los soporta, el driver usa lo máximo que tenga (p. ej. 30)
+    cap.set(cv2.CAP_PROP_FPS,          60)
 
     # Warm-up: algunos drivers DirectShow no aplican props hasta el primer grab
     cap.read()
+    try:
+        fcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+        fcc_txt = "".join(chr((fcc >> (8 * i)) & 0xFF) for i in range(4))
+        print(f"[CAM] Formato={fcc_txt} "
+              f"{int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} "
+              f"@ {cap.get(cv2.CAP_PROP_FPS):.0f} FPS")
+    except Exception:
+        pass
 
     autofocus = bool(settings.get("autofocus", True))
     if autofocus:
@@ -346,8 +360,14 @@ class PhotoboothBackend:
         self.cap            = None
         self.detector       = None
         self.running        = True
-        self._executor      = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        # Captura + encode live + MediaPipe + polaroid pueden coincidir
+        self._executor      = concurrent.futures.ThreadPoolExecutor(max_workers=6)
         self._processing    = False
+        # Vista en vivo fluida: el envío de cuadros va aparte del detector de manos
+        self._sending        = False
+        self._palm_progress  = 0.0
+        self._last_gesture   = {"handDetected": False, "palm": False,
+                                "fist": False, "peace": False}
 
         # Estado
         self.state           = "idle"
@@ -399,6 +419,69 @@ class PhotoboothBackend:
                 dead.add(ws)
         self.clients -= dead
 
+    def _active_event_for_ui(self):
+        """Evento activo + 'guideAspect' (ancho/alto del hueco) si la plantilla
+        tiene huecos cuadrados (Polaroid 1:1). La vista en vivo usa ese dato para
+        dibujar la guía de recorte. No modifica el evento guardado."""
+        active = self.events_mgr.get_active()
+        if not active:
+            return active
+        out = dict(active)
+        try:
+            tid = active.get("templateId")
+            tmpl = self.templates_mgr.get_template(tid) if tid else None
+            slots = (tmpl or {}).get("slots") or []
+            if slots:
+                ratio = slots[0]["w"] / slots[0]["h"]
+                if 0.9 <= ratio <= 1.1:
+                    out["guideAspect"] = round(ratio, 4)
+        except Exception:
+            pass
+        return out
+
+    async def polaroid_from_upload(self, data: bytes, event_id: str, crop: dict) -> dict:
+        """Foto subida a mano (p. ej. de la Osmo): recorte -> plantilla del evento.
+        Guarda fotoN_1.jpg y tiraN.jpg en la carpeta del evento (calidad 95) y las
+        sube a ECA360 si el evento tiene ingestUrl. No toca la cámara ni las sesiones."""
+        import io
+        ev = self.events_mgr.get_event(event_id)
+        if not ev:
+            return {"error": "Evento no encontrado"}
+        tid = ev.get("templateId")
+        tmpl = self.templates_mgr.get_template(tid) if tid else None
+        if not tmpl or not tmpl.get("slots"):
+            return {"error": "Este evento no tiene una plantilla con huecos"}
+        bg   = self.templates_mgr.get_background_path(tid)
+        sdir = str(self.events_mgr.get_sessions_dir(event_id))
+
+        def _work():
+            from PIL import Image as PILImage, ImageOps
+            im = ImageOps.exif_transpose(PILImage.open(io.BytesIO(data))).convert("RGB")
+            W, H = im.size
+            x = max(0, min(int(round(float(crop.get("x", 0)))), W - 1))
+            y = max(0, min(int(round(float(crop.get("y", 0)))), H - 1))
+            w = max(1, min(int(round(float(crop.get("w", W)))), W - x))
+            h = max(1, min(int(round(float(crop.get("h", H)))), H - y))
+            im = im.crop((x, y, x + w, y + h))
+            photo = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
+            n = next_session_number(sdir)
+            photo_path = os.path.join(sdir, f"foto{n}_1.jpg")
+            save_image(photo_path, photo, jpeg_quality=95)
+            count = max(int(sl.get("photoIndex", 1)) for sl in tmpl["slots"])
+            strip = make_strip_with_template([photo] * max(1, count), tmpl, bg)
+            strip_path = os.path.join(sdir, f"tira{n}.jpg")
+            save_image(strip_path, strip, jpeg_quality=95)
+            return n, photo_path, strip_path, strip.shape[1], strip.shape[0]
+
+        loop = asyncio.get_running_loop()
+        n, photo_path, strip_path, sw, sh = await loop.run_in_executor(self._executor, _work)
+        print(f"  \U0001f5bc\ufe0f  Polaroid subida: foto{n}_1.jpg + tira{n}.jpg ({sw}x{sh}) → {sdir}")
+        ingest_url = (ev.get("ingestUrl") or "").strip()
+        if ingest_url:
+            asyncio.create_task(upload_to_eca360(ingest_url, photo_path, self.broadcast))
+            asyncio.create_task(upload_to_eca360(ingest_url, strip_path, self.broadcast))
+        return {"ok": True, "session": n, "eventId": event_id, "width": sw, "height": sh}
+
     async def ws_handler(self, websocket):
         self.clients.add(websocket)
         print(f"[WS] Cliente conectado  ({len(self.clients)} total)")
@@ -406,7 +489,7 @@ class PhotoboothBackend:
             "type":         "init",
             "state":        self.state,
             "debug":        self.debug_mode,
-            "activeEvent":  self.events_mgr.get_active(),
+            "activeEvent":  self._active_event_for_ui(),
             "activeId":     self.events_mgr.active_id,
             "captureMode":  self.capture_mode,
             "test":         self.test_session,
@@ -459,6 +542,12 @@ class PhotoboothBackend:
                 await self._resume_manual_shot()
         elif t == "cancel_session":
             await self._cancel_session()
+        elif t == "delete_photo":
+            try:
+                idx = int(msg.get("index", -1))
+            except (TypeError, ValueError):
+                idx = -1
+            await self._delete_photo(idx)
         elif t == "quit":
             self.running = False
 
@@ -467,7 +556,14 @@ class PhotoboothBackend:
         now  = time.time()
         loop = asyncio.get_running_loop()
 
-        rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        # El detector de manos revisa una copia chica (más rápido);
+        # las fotos siguen usando el cuadro completo.
+        h, w = frame.shape[:2]
+        small = frame
+        if w > DETECT_W:
+            small = cv2.resize(frame, (DETECT_W, int(h * DETECT_W / w)),
+                               interpolation=cv2.INTER_AREA)
+        rgb    = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         detection = await loop.run_in_executor(self._executor, self.detector.detect, mp_img)
 
@@ -563,24 +659,48 @@ class PhotoboothBackend:
                 self.test_session = False
                 await self.broadcast({"type": "state", "state": "idle", "test": False})
 
-        # Live: siempre el frame de cámara (sin crop/resize del evento).
-        # El WxH del evento + LUT solo aplican al disparar la foto.
-        frame_b64 = await loop.run_in_executor(self._executor, lambda: to_b64(frame))
+        # Guardar el último gesto; la vista en vivo se manda aparte (_send_frame)
+        self._palm_progress = palm_progress
+        self._last_gesture  = {
+            "handDetected": hand_detected,
+            "palm":         palm_open,
+            "fist":         fist,
+            "peace":        peace,
+        }
 
-        is_flash = now < self.flash_until
-        await self.broadcast({
-            "type":         "frame",
-            "data":         frame_b64,
-            "flash":        is_flash,
-            "palmProgress": palm_progress,
-            "gesture": {
-                "handDetected": hand_detected,
-                "palm":         palm_open,
-                "fist":         fist,
-                "peace":        peace,
-            },
-            "debugMode": self.debug_mode,
-        })
+    async def _send_frame(self, frame):
+        """Manda el cuadro en vivo sin esperar al detector de manos."""
+        try:
+            loop = asyncio.get_running_loop()
+            # Live: frame de cámara sin crop/resize del evento (eso solo al disparar).
+            # Filtro en vivo: si el evento activo tiene filtro, se ve aquí con la
+            # versión rápida del LUT; la foto final usa el LUT exacto.
+            filter_id = (self.events_mgr.get_active() or {}).get("filterId") or None
+            filters_mgr = self.filters_mgr
+
+            def _encode():
+                f = frame
+                if filter_id:
+                    try:
+                        f = filters_mgr.apply_preview(f, filter_id)
+                    except Exception as exc:
+                        print(f"[send_frame] filtro en vivo falló: {exc}")
+                return to_b64(f)
+
+            frame_b64 = await loop.run_in_executor(self._executor, _encode)
+            is_flash = time.time() < self.flash_until
+            await self.broadcast({
+                "type":         "frame",
+                "data":         frame_b64,
+                "flash":        is_flash,
+                "palmProgress": self._palm_progress,
+                "gesture":      dict(self._last_gesture),
+                "debugMode":    self.debug_mode,
+            })
+        except Exception as e:
+            print(f"[send_frame] error: {e}")
+        finally:
+            self._sending = False
 
     async def _start_session(self, test: bool = False):
         self.state         = "countdown"
@@ -656,6 +776,86 @@ class PhotoboothBackend:
             "captureMode": "manual",
         })
         print(f"  ▶️  Manual: foto {self.photo_count + 1}/{self.session_burst} en {self.session_countdown}s")
+
+    async def _delete_photo(self, index: int):
+        """Quita una foto ya tomada (solo modo manual, estado waiting)."""
+        if self.capture_mode != "manual" or self.state != "waiting":
+            print(f"[DELETE] ignorado — mode={self.capture_mode} state={self.state}")
+            return
+        if index < 0 or index >= len(self.photos_taken):
+            print(f"[DELETE] índice inválido: {index}")
+            return
+
+        sdir = self.session_dir
+        snum = self.session_num
+        is_test = self.test_session
+        old_n = len(self.photos_taken)
+
+        def _renumber_files():
+            if is_test or not sdir or not snum:
+                return
+            # fotoN_K.jpg → renumerar tras borrar K=index+1
+            drop = os.path.join(sdir, f"foto{snum}_{index + 1}.jpg")
+            try:
+                if os.path.isfile(drop):
+                    os.remove(drop)
+            except OSError as exc:
+                print(f"  [DELETE] no se pudo borrar {drop}: {exc}")
+            # Renombrar de atrás hacia adelante para no pisar
+            for k in range(index + 2, old_n + 1):
+                src = os.path.join(sdir, f"foto{snum}_{k}.jpg")
+                dst = os.path.join(sdir, f"foto{snum}_{k - 1}.jpg")
+                if not os.path.isfile(src):
+                    continue
+                try:
+                    if os.path.isfile(dst):
+                        os.remove(dst)
+                    os.rename(src, dst)
+                except OSError as exc:
+                    print(f"  [DELETE] rename {src} → {dst}: {exc}")
+
+        def _thumbs(photos):
+            out = []
+            for photo in photos:
+                th = 240
+                tw = max(1, int(photo.shape[1] * th / max(1, photo.shape[0])))
+                _, tbuf = cv2.imencode(
+                    ".jpg", cv2.resize(photo, (tw, th)),
+                    [cv2.IMWRITE_JPEG_QUALITY, 82],
+                )
+                out.append(base64.b64encode(tbuf).decode())
+            return out
+
+        del self.photos_taken[index]
+        self.photo_count = len(self.photos_taken)
+
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._executor, _renumber_files)
+        thumbs = await loop.run_in_executor(
+            self._executor, lambda: _thumbs(list(self.photos_taken))
+        )
+
+        print(
+            f"  🗑️  Manual: eliminada foto {index + 1} "
+            f"→ quedan {self.photo_count}/{self.session_burst}"
+        )
+        await self.broadcast({
+            "type": "photos_updated",
+            "photos": thumbs,
+            "photoCount": self.photo_count,
+            "totalPhotos": self.session_burst,
+            "deletedIndex": index,
+            "test": is_test,
+            "captureMode": "manual",
+        })
+        await self.broadcast({
+            "type": "state",
+            "state": "waiting",
+            "photoCount": self.photo_count,
+            "totalPhotos": self.session_burst,
+            "test": is_test,
+            "captureMode": "manual",
+        })
 
     async def _cancel_session(self):
         """C: cancela la sesión en curso y borra fotos/tira guardadas."""
@@ -867,6 +1067,32 @@ class PhotoboothBackend:
                     "captureMode": "auto",
                 })
 
+    @staticmethod
+    def _camera_hw_hint() -> str:
+        """Estado PnP de la webcam (tapa física / desconectado)."""
+        if sys.platform != "win32":
+            return ""
+        try:
+            import subprocess
+            r = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "Get-PnpDevice -Class Camera -ErrorAction SilentlyContinue "
+                    "| Select-Object -First 1 -ExpandProperty Status",
+                ],
+                capture_output=True, text=True, timeout=5,
+            )
+            status = (r.stdout or "").strip()
+            if status and status.lower() not in ("ok",):
+                return (
+                    f" Windows reporta la cámara como «{status}». "
+                    "Abre del todo la tapa física de la webcam, espera 2–3 s "
+                    "y, si sigue igual, cierra/abre la tapa otra vez o reinicia la laptop."
+                )
+        except Exception:
+            pass
+        return ""
+
     def _open_capture(self, index: int):
         """Abre la cámara; devuelve VideoCapture o None."""
         cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
@@ -881,13 +1107,25 @@ class PhotoboothBackend:
                 cap.release()
             except Exception:
                 pass
-            print(f"[CAM] ERROR: no se pudo abrir cámara índice {index}")
+            hint = self._camera_hw_hint()
+            print(f"[CAM] ERROR: no se pudo abrir cámara índice {index}.{hint}")
             return None
         configure_capture(cap, self.settings)
-        # Verificar que entrega frames
-        ok, _ = cap.read()
-        if not ok:
+        # Warm-up: tras tapa física / cambio MJPG los primeros frames pueden ir vacíos
+        ok, frame = False, None
+        for _ in range(12):
+            ok, frame = cap.read()
+            if ok and frame is not None and float(frame.mean()) > 3.0:
+                break
+        if not ok or frame is None:
             print(f"[CAM] ERROR: cámara {index} abierta pero no entrega frames")
+            try:
+                cap.release()
+            except Exception:
+                pass
+            return None
+        if float(frame.mean()) <= 3.0:
+            print(f"[CAM] ERROR: cámara {index} entrega imagen negra (tapa física?)")
             try:
                 cap.release()
             except Exception:
@@ -943,7 +1181,7 @@ class PhotoboothBackend:
 
     async def capture_loop(self):
         loop           = asyncio.get_running_loop()
-        frame_interval = 1.0 / 30
+        frame_interval = 1.0 / 60
         fail_streak    = 0
         last_reopen_at = 0.0
         while self.running:
@@ -959,9 +1197,18 @@ class PhotoboothBackend:
                         self._executor, lambda: self._open_capture(idx)
                     )
                     if self.cap is None and self.clients:
+                        hint = await loop.run_in_executor(
+                            self._executor, self._camera_hw_hint
+                        )
                         await self.broadcast({
                             "type": "camera_error",
-                            "msg": "No se pudo abrir la cámara. Cierra otras apps que la usen (Chrome, Zoom, Cámara de Windows) o reinicia el dispositivo.",
+                            "msg": (
+                                "No se pudo abrir la cámara."
+                                + (hint or (
+                                    " Cierra otras apps (Chrome, Zoom, Cámara de Windows), "
+                                    "abre la tapa física de la webcam y reintenta."
+                                ))
+                            ),
                         })
                 await asyncio.sleep(0.5)
                 continue
@@ -987,9 +1234,13 @@ class PhotoboothBackend:
             if self.settings.get("flip_vertical"):
                 frame = cv2.flip(frame, 0)
             if self.clients:
+                # Vista en vivo: se manda cada cuadro que se alcance, sin esperar al detector
+                if not self._sending:
+                    self._sending = True
+                    asyncio.create_task(self._send_frame(frame))
                 if not self._processing:
                     # Lanzar como tarea independiente: el loop de captura
-                    # no espera — sigue leyendo frames a 30fps.
+                    # no espera — sigue leyendo frames a ~60fps.
                     # Si el frame anterior sigue procesándose, se descarta éste.
                     self._processing = True
                     asyncio.create_task(self._safe_process(frame))
@@ -1032,6 +1283,8 @@ class PhotoboothBackend:
                 self._apply_focus_settings,
                 self._open_camera_settings_dialog,
                 self.filters_mgr,
+                self.polaroid_from_upload,
+                self._active_event_for_ui,
             )
             cabin360_mgr = Cabin360Manager()
             cabin360_runner = await start_cabin360_server(cabin360_mgr)
