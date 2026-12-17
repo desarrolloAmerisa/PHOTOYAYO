@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
 import { ThemeProvider, useTheme } from './ThemeContext'
+import Templates360Panel from './components/Templates360'
 
 const API = 'http://localhost:8767'
 
@@ -9,6 +10,7 @@ const PHASE_LABEL = {
   saving:          'Guardando',
   compressing:     'Comprimiendo',
   framing:         'Aplicando marco',
+  editing:         'Editando',
   thumbnail:       'Miniatura',
   uploading:       'Subiendo video',
   uploading_thumb: 'Subiendo miniatura',
@@ -54,6 +56,9 @@ function Cabin360Inner() {
   const [logs, setLogs]             = useState([])
   const [logFilterJob, setLogFilterJob] = useState(null)
   const [expandedJob, setExpandedJob] = useState(null)
+  const [view, setView]             = useState('events')
+  const [templates, setTemplates]   = useState([])
+  const [tplBusy, setTplBusy]       = useState(false)
   const fileRef  = useRef(null)
   const frameRef = useRef(null)
   const SETUP_KEY = 'cabin360_setup_seen_v1'
@@ -133,6 +138,34 @@ function Cabin360Inner() {
   }, [selectedId])
 
   useEffect(() => { fetchEvents() }, [fetchEvents])
+
+  const fetchTemplates = useCallback(async () => {
+    try {
+      const r = await fetch(`${API}/api/360/templates`)
+      const j = await r.json()
+      setTemplates(j.templates || [])
+    } catch { /* ignore */ }
+  }, [])
+  useEffect(() => { fetchTemplates() }, [fetchTemplates])
+
+  const setEventTemplate = async (templateId) => {
+    if (!selected) return
+    setTplBusy(true)
+    try {
+      const r = await fetch(`${API}/api/360/events/${encodeURIComponent(selected.id)}/template`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templateId: templateId || null }),
+      })
+      const j = await r.json()
+      if (j.error) throw new Error(j.error)
+      setEvents(prev => prev.map(e => e.id === selected.id ? j : e))
+    } catch (e) {
+      setError(e.message || 'No se pudo asignar la plantilla')
+    } finally {
+      setTplBusy(false)
+    }
+  }
   useEffect(() => { fetchJobs() }, [fetchJobs])
 
   useEffect(() => {
@@ -404,6 +437,19 @@ function Cabin360Inner() {
         <div className="flex items-center gap-3" style={{ WebkitAppRegion: 'no-drag' }}>
           <span className={`font-black text-base tracking-wider ${t.text}`}>🎥 CABINA 360</span>
           <span className={`text-xs font-mono ${t.textFaint}`}>ECA MID</span>
+          <div className={`ml-3 flex rounded-lg border ${t.borderMed} overflow-hidden`}>
+            {[['events', 'Eventos'], ['templates', 'Plantillas de edición']].map(([k, l]) => (
+              <button
+                key={k}
+                onClick={() => { setView(k); if (k === 'events') { fetchTemplates(); fetchEvents() } }}
+                className={`px-3 py-1 text-xs font-bold ${view === k
+                  ? 'bg-pink-500/20 text-pink-300'
+                  : `${t.textMuted} ${t.bgHover}`}`}
+              >
+                {l}
+              </button>
+            ))}
+          </div>
           {!ffmpegOk && (
             <span className="text-[11px] font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-full">
               ffmpeg no detectado
@@ -531,6 +577,16 @@ function Cabin360Inner() {
         </div>
       )}
 
+      {view === 'templates' ? (
+        <Templates360Panel
+          t={t}
+          isDark={isDark}
+          API={API}
+          events={events}
+          selectedEventId={selectedId}
+          onTemplatesChanged={setTemplates}
+        />
+      ) : (
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <aside className={`w-56 flex flex-col border-r ${t.border} ${t.bgSidebar}`}>
           <div className={`px-3 py-3 border-b ${t.border}`}>
@@ -735,6 +791,34 @@ function Cabin360Inner() {
                       onChange={e => uploadFrame(e.target.files?.[0])}
                     />
                   </div>
+
+                  <div>
+                    <p className={`text-[10px] font-bold uppercase tracking-widest mb-2 ${t.textFaint}`}>
+                      Plantilla de edición <span className={t.textUltra}>(opcional)</span>
+                    </p>
+                    <select
+                      value={selected.templateId || ''}
+                      disabled={tplBusy}
+                      onChange={e => setEventTemplate(e.target.value)}
+                      className={`w-full rounded-lg px-2 py-2 text-sm outline-none ${t.input}`}
+                    >
+                      <option value="" className="text-black">Sin plantilla (solo marco)</option>
+                      {templates.map(tp => (
+                        <option key={tp.id} value={tp.id} className="text-black">{tp.name}</option>
+                      ))}
+                    </select>
+                    <p className={`text-[10px] mt-1.5 leading-snug ${t.textUltra}`}>
+                      {selected.templateId
+                        ? 'Los videos nuevos se editan con esta plantilla. El marco del evento se usa si la plantilla dice «marco del evento».'
+                        : 'Sin plantilla: se comprime y se pone el marco, como siempre.'}
+                    </p>
+                    <button
+                      onClick={() => setView('templates')}
+                      className={`mt-2 text-[11px] font-semibold underline ${t.textMuted}`}
+                    >
+                      Crear o editar plantillas
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex flex-col min-h-0 overflow-hidden">
@@ -755,7 +839,9 @@ function Cabin360Inner() {
                         {uploading ? 'Recibiendo videos…' : 'Arrastra videos aquí'}
                       </p>
                       <p className={`text-xs mt-1 ${t.textFaint}`}>
-                        o haz clic para elegir varios · comprime → marco → thumb → ingest
+                        o haz clic para elegir varios · {selected.templateId
+                          ? `edita con «${templates.find(x => x.id === selected.templateId)?.name || 'plantilla'}» → thumb → ingest`
+                          : 'comprime → marco → thumb → ingest'}
                       </p>
                     </div>
                     <input
@@ -831,6 +917,17 @@ function Cabin360Inner() {
                             >
                               Ver logs
                             </button>
+                            {job.extraFormat && job.phase === 'done' && (
+                              <a
+                                href={`${API}/api/360/events/${encodeURIComponent(selected.id)}/videos/${job.id}/extra`}
+                                className="text-[11px] font-bold text-sky-400 hover:text-sky-300"
+                              >
+                                Descargar versión {job.extraFormat}
+                              </a>
+                            )}
+                            {job.templateName && (
+                              <span className={`text-[10px] ${t.textUltra}`}>Plantilla: {job.templateName}</span>
+                            )}
                             {job.phase === 'error' && (
                               <button
                                 onClick={() => retryJob(job.id)}
@@ -864,6 +961,7 @@ function Cabin360Inner() {
           )}
         </main>
       </div>
+      )}
     </div>
   )
 }

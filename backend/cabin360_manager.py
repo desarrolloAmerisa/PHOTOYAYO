@@ -3,6 +3,8 @@ Cabin360Manager — eventos locales + cola de procesamiento de videos 360.
 
 Pipeline por video:
   queued → saving → compressing → framing → thumbnail → uploading → uploading_thumb → done | error
+  Con plantilla de edición (edit_templates360.py):
+  queued → saving → editing → thumbnail → uploading → uploading_thumb → done | error
 """
 
 from __future__ import annotations
@@ -17,13 +19,18 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from edit_templates360 import (
+    ASSET_KINDS, FORMATS, TEMPLATES_ROOT, TRANSITIONS, RenderError, Renderer,
+    TemplateStore, detect_beats, list_lut_filters,
+)
+
 ROOT = Path(__file__).parent.parent
 EVENTS_ROOT = ROOT / "events360"
 EVENTS_FILE = ROOT / "events360.json"
 
 _INVALID = re.compile(r'[<>:"/\\|?*]')
 PHASES = (
-    "queued", "saving", "compressing", "framing",
+    "queued", "saving", "compressing", "framing", "editing",
     "thumbnail", "uploading", "uploading_thumb", "done", "error",
 )
 
@@ -73,6 +80,10 @@ class Cabin360Manager:
         self.ffprobe = find_binary("ffprobe", "FFPROBE_PATH")
         EVENTS_ROOT.mkdir(exist_ok=True)
         self._load()
+        # Plantillas de edición
+        self.tpl_store = TemplateStore()
+        self.previews: dict[str, dict] = {}
+        self._preview_lock = asyncio.Lock()
         self.log("info", f"Cabina 360 lista · ffmpeg={'OK' if self.ffmpeg else 'NO'} · ffprobe={'OK' if self.ffprobe else 'NO'}")
 
     def log(self, level: str, message: str, job_id: str | None = None):
@@ -216,6 +227,7 @@ class Cabin360Manager:
             "name": name,
             "ingestUrl": url,
             "hasFrame": False,
+            "templateId": None,
             "createdAt": datetime.now().isoformat(),
         }
         self.events[eid] = event
@@ -302,6 +314,143 @@ class Cabin360Manager:
         p = self._event_dir(eid) / "marco.png"
         return p if p.is_file() else None
 
+    # ── Plantilla de edición del evento ───────────────────────────────────────
+
+    def set_event_template(self, eid: str, tid: str | None) -> tuple[dict | None, str | None]:
+        e = self.events.get(eid)
+        if not e:
+            return None, "Evento no encontrado"
+        tid = (tid or "").strip() or None
+        if tid and not self.tpl_store.get(tid):
+            return None, "Plantilla no encontrada"
+        e["templateId"] = tid
+        self._save()
+        return e, None
+
+    def renderer(self) -> Renderer:
+        if not self.ffmpeg or not self.ffprobe:
+            self.refresh_binaries()
+        if not self.ffmpeg or not self.ffprobe:
+            raise RuntimeError("ffmpeg/ffprobe no encontrados")
+        r = getattr(self, "_renderer", None)
+        if r is None or r.ffmpeg != self.ffmpeg:
+            r = Renderer(self.ffmpeg, self.ffprobe, log=lambda m: self.log("info", m))
+            self._renderer = r
+        return r
+
+    def delete_template(self, tid: str) -> bool:
+        ok = self.tpl_store.delete(tid)
+        if ok:
+            changed = False
+            for e in self.events.values():
+                if e.get("templateId") == tid:
+                    e["templateId"] = None
+                    changed = True
+            if changed:
+                self._save()
+            self.previews.pop(tid, None)
+        return ok
+
+    # ── Video de muestra y vista previa ──────────────────────────────────────
+
+    def sample_path(self) -> Path | None:
+        for p in TEMPLATES_ROOT.glob("_muestra.*"):
+            if p.is_file():
+                return p
+        return None
+
+    def set_sample(self, filename: str, data: bytes) -> Path:
+        for p in TEMPLATES_ROOT.glob("_muestra.*"):
+            p.unlink(missing_ok=True)
+        ext = Path(filename or "").suffix.lower() or ".mp4"
+        p = TEMPLATES_ROOT / f"_muestra{ext}"
+        TEMPLATES_ROOT.mkdir(exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+    def preview_path(self, tid: str) -> Path | None:
+        p = self.tpl_store.dir(tid) / "_preview.mp4"
+        return p if p.is_file() else None
+
+    def preview_status(self, tid: str) -> dict:
+        st = dict(self.previews.get(tid) or {"state": "idle", "progress": 0, "msg": ""})
+        st["hasVideo"] = bool(self.preview_path(tid))
+        return st
+
+    async def start_preview(self, tid: str, quick: bool = True, event_id: str | None = None) -> dict:
+        tpl = self.tpl_store.get(tid)
+        if not tpl:
+            raise ValueError("Plantilla no encontrada")
+        sample = self.sample_path()
+        if not sample:
+            raise ValueError("Primero sube un video de muestra")
+        cur = self.previews.get(tid)
+        if cur and cur.get("state") == "running":
+            return self.preview_status(tid)
+        st = {"state": "running", "progress": 1, "msg": "Preparando…", "error": None,
+              "startedAt": datetime.now().isoformat(timespec="seconds"), "quick": quick}
+        self.previews[tid] = st
+        ev = self.events.get(event_id) if event_id else (self.events.get(self.active_id) if self.active_id else None)
+        frame = self.get_frame_path(ev["id"]) if ev else None
+        name = (ev or {}).get("name") or "Evento de prueba"
+
+        def prog(p, m):
+            st["progress"], st["msg"] = p, m
+
+        def work():
+            out = self.tpl_store.dir(tid) / "_preview.mp4"
+            wd = self.tpl_store.dir(tid) / "_trabajo_preview"
+            try:
+                t0 = datetime.now()
+                info = self.renderer().render(
+                    tpl, self.tpl_store, sample, out, wd,
+                    event_name=name, event_frame=frame, preview=quick, progress=prog)
+                secs = (datetime.now() - t0).total_seconds()
+                st.update(state="done", progress=100,
+                          msg=f"Lista en {secs:.0f} s · {info['width']}x{info['height']} · {info['duration']} s",
+                          info=info)
+            except Exception as exc:
+                st.update(state="error", msg="Error en la vista previa", error=str(exc)[:900])
+                self.log("error", f"Vista previa {tid}: {exc}")
+            finally:
+                shutil.rmtree(wd, ignore_errors=True)
+
+        async def runner():
+            async with self._preview_lock:
+                await asyncio.get_running_loop().run_in_executor(None, work)
+
+        asyncio.get_running_loop().create_task(runner())
+        return self.preview_status(tid)
+
+    async def detect_template_beats(self, tid: str) -> dict:
+        music = self.tpl_store.asset_path(tid, "music")
+        if not music:
+            raise ValueError("La plantilla no tiene música")
+        if not self.ffmpeg:
+            self.refresh_binaries()
+        res = await asyncio.get_running_loop().run_in_executor(None, detect_beats, self.ffmpeg, music)
+        tpl = self.tpl_store.templates.get(tid)
+        beats = dict(tpl.get("beats") or {})
+        beats.update(times=res["times"], bpm=res["bpm"])
+        self.tpl_store.update(tid, {"beats": beats})
+        return res
+
+    def catalog(self) -> dict:
+        return {
+            "transitions": [{"id": k, "label": v} for k, v in TRANSITIONS.items()],
+            "formats": list(FORMATS.keys()),
+            "assetKinds": {k: {"label": v["label"], "exts": v["exts"]} for k, v in ASSET_KINDS.items()},
+            "luts": list_lut_filters(),
+            "sample": {"exists": bool(self.sample_path()),
+                       "name": self.sample_path().name if self.sample_path() else None},
+        }
+
+    def get_extra_path(self, eid: str, jid: str) -> Path | None:
+        vdir = self._event_dir(eid) / "videos" / jid
+        for p in vdir.glob("processed_*.mp4"):
+            return p
+        return None
+
     # ── Jobs / cola ───────────────────────────────────────────────────────────
 
     def ensure_worker(self, loop: asyncio.AbstractEventLoop):
@@ -352,6 +501,7 @@ class Cabin360Manager:
             "createdAt": datetime.now().isoformat(),
             "hasFrame": bool(e.get("hasFrame")),
             "ingestUrl": e.get("ingestUrl"),
+            "templateId": e.get("templateId"),
         }
         self.jobs[jid] = job
         self.log("info", f"Recibido {filename} ({len(file_bytes)} bytes)", jid)
@@ -464,6 +614,49 @@ class Cabin360Manager:
         processed = vdir / "processed.mp4"
         thumb = vdir / "thumb.jpg"
         frame = self.get_frame_path(eid)
+
+        tpl = self.tpl_store.get(e.get("templateId")) if e.get("templateId") else None
+        if tpl:
+            await self._edit_with_template(job, e, tpl, original, processed, vdir, frame)
+        else:
+            await self._compress_and_frame(job, original, compressed, processed, frame)
+        await self._thumb_and_upload(job, e, compressed, processed, thumb)
+
+    async def _edit_with_template(self, job, e, tpl, original, processed, vdir, frame):
+        loop = asyncio.get_running_loop()
+        job["templateName"] = tpl.get("name")
+        self._set(job, "editing", 10, f"Editando con plantilla «{tpl.get('name')}»…")
+
+        def prog(p, m):
+            job["progress"] = 10 + int(p * 0.6)
+            job["msg"] = m
+
+        wd = vdir / "_trabajo"
+        try:
+            def run_main():
+                return self.renderer().render(
+                    tpl, self.tpl_store, original, processed, wd,
+                    event_name=e.get("name") or "", event_frame=frame, progress=prog)
+            info = await loop.run_in_executor(None, run_main)
+            self._set(job, "editing", 70, f"Edición lista · {info['duration']} s · {info['width']}x{info['height']}")
+            extra = (tpl.get("output") or {}).get("extra") or "none"
+            main_fmt = (tpl.get("output") or {}).get("format") or "9:16"
+            if extra in FORMATS and extra != "none" and extra != main_fmt:
+                self._set(job, "editing", 72, f"Creando versión {extra}…")
+                tag = extra.replace(":", "x")
+                def run_extra():
+                    return self.renderer().render(
+                        tpl, self.tpl_store, original, vdir / f"processed_{tag}.mp4", wd,
+                        event_name=e.get("name") or "", event_frame=frame, fmt=extra)
+                await loop.run_in_executor(None, run_extra)
+                job["extraFormat"] = extra
+                self._set(job, "editing", 76, f"Versión {extra} guardada en la computadora")
+        except RenderError as exc:
+            raise RuntimeError(f"Plantilla: {exc}") from exc
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+
+    async def _compress_and_frame(self, job, original, compressed, processed, frame):
         loop = asyncio.get_running_loop()
 
         # ── Comprimir ─────────────────────────────────────────────────────────
@@ -484,7 +677,6 @@ class Cabin360Manager:
         self._set(job, "compressing", 45, "Compresión lista")
 
         # ── Marco ─────────────────────────────────────────────────────────────
-        source_for_thumb = compressed
         if frame and frame.is_file():
             self._set(job, "framing", 50, "Aplicando marco…")
 
@@ -525,12 +717,14 @@ class Cabin360Manager:
                     self._run_ffmpeg(cmd2, job, timeout=600, expect_file=processed, min_bytes=8192)
 
             await loop.run_in_executor(None, _frame)
-            source_for_thumb = processed
             self._set(job, "framing", 65, "Marco aplicado")
         else:
             shutil.copy2(compressed, processed)
-            source_for_thumb = processed
             self._set(job, "framing", 65, "Sin marco — omitido")
+
+    async def _thumb_and_upload(self, job, e, compressed, processed, thumb):
+        loop = asyncio.get_running_loop()
+        source_for_thumb = processed
 
         # ── Thumbnail ─────────────────────────────────────────────────────────
         self._set(job, "thumbnail", 70, "Generando miniatura…")

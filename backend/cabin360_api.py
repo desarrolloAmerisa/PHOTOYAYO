@@ -19,6 +19,24 @@ Cabina 360 API — aiohttp en puerto 8767.
   GET    /api/360/events/{id}/jobs
   GET    /api/360/jobs/{jobId}
   GET    /api/360/events/{id}/videos/{jobId}/thumb
+  GET    /api/360/events/{id}/videos/{jobId}/extra      (2.º formato)
+  PUT    /api/360/events/{id}/template                  {templateId}
+
+  Plantillas de edición:
+  GET    /api/360/templates                             (+ catálogo)
+  POST   /api/360/templates
+  GET    /api/360/templates/{tid}
+  PUT    /api/360/templates/{tid}
+  DELETE /api/360/templates/{tid}
+  POST   /api/360/templates/{tid}/duplicate
+  GET    /api/360/templates/{tid}/assets/{kind}
+  POST   /api/360/templates/{tid}/assets/{kind}
+  DELETE /api/360/templates/{tid}/assets/{kind}
+  POST   /api/360/templates/{tid}/beats                 (detectar ritmo)
+  POST   /api/360/templates/{tid}/preview?quick=1&eventId=
+  GET    /api/360/templates/{tid}/preview/status
+  GET    /api/360/templates/{tid}/preview/video
+  GET    /api/360/sample            POST /api/360/sample (video de muestra)
 """
 
 from __future__ import annotations
@@ -31,6 +49,7 @@ from cabin360_manager import Cabin360Manager
 CABIN360_PORT = 8767
 MAX_VIDEO = 2 * 1024 * 1024 * 1024  # 2 GB
 MAX_FRAME = 30 * 1024 * 1024
+MAX_ASSET = 600 * 1024 * 1024
 
 
 def _cors() -> dict:
@@ -233,6 +252,148 @@ def make_cabin360_app(mgr: Cabin360Manager) -> web.Application:
             raise web.HTTPNotFound()
         return web.FileResponse(path, headers={**_cors(), "Cache-Control": "private, max-age=60"})
 
+    # ── Plantillas de edición ────────────────────────────────────────────────
+
+    async def _read_file_field(request, limit):
+        reader = await request.multipart()
+        while True:
+            field = await reader.next()
+            if field is None:
+                return None, None
+            if field.filename is None:
+                await field.read(decode=False)
+                continue
+            data = bytearray()
+            while True:
+                chunk = await field.read_chunk(256 * 1024)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > limit:
+                    raise ValueError(f"El archivo supera {limit // (1024 * 1024)} MB")
+            return field.filename, bytes(data)
+
+    async def tpl_list(request):
+        return _ok({"templates": mgr.tpl_store.list(), **mgr.catalog()})
+
+    async def tpl_create(request):
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        return _ok(mgr.tpl_store.create(body or {}), 201)
+
+    async def tpl_get(request):
+        tid = request.match_info["tid"]
+        t = mgr.tpl_store.templates.get(tid)
+        return _ok(mgr.tpl_store.public(t)) if t else _err("Plantilla no encontrada", 404)
+
+    async def tpl_update(request):
+        tid = request.match_info["tid"]
+        try:
+            body = await request.json()
+        except Exception:
+            return _err("JSON inválido")
+        t = mgr.tpl_store.update(tid, body)
+        return _ok(t) if t else _err("Plantilla no encontrada", 404)
+
+    async def tpl_delete(request):
+        tid = request.match_info["tid"]
+        return _ok({"ok": True}) if mgr.delete_template(tid) else _err("Plantilla no encontrada", 404)
+
+    async def tpl_duplicate(request):
+        tid = request.match_info["tid"]
+        t = mgr.tpl_store.duplicate(tid)
+        return _ok(t, 201) if t else _err("Plantilla no encontrada", 404)
+
+    async def tpl_asset_get(request):
+        p = mgr.tpl_store.asset_path(request.match_info["tid"], request.match_info["kind"])
+        if not p:
+            raise web.HTTPNotFound()
+        return web.FileResponse(p, headers={**_cors(), "Cache-Control": "no-cache"})
+
+    async def tpl_asset_upload(request):
+        tid, kind = request.match_info["tid"], request.match_info["kind"]
+        try:
+            filename, data = await _read_file_field(request, MAX_ASSET)
+        except ValueError as exc:
+            return _err(str(exc), 413)
+        except Exception as exc:
+            return _err(f"Error al recibir archivo: {exc}")
+        if not data:
+            return _err("Archivo requerido")
+        t, err = mgr.tpl_store.set_asset(tid, kind, filename, data)
+        return _ok(t) if t else _err(err or "Error")
+
+    async def tpl_asset_delete(request):
+        tid, kind = request.match_info["tid"], request.match_info["kind"]
+        if tid not in mgr.tpl_store.templates:
+            return _err("Plantilla no encontrada", 404)
+        mgr.tpl_store.remove_asset(tid, kind)
+        return _ok(mgr.tpl_store.public(mgr.tpl_store.templates[tid]))
+
+    async def tpl_beats(request):
+        tid = request.match_info["tid"]
+        try:
+            res = await mgr.detect_template_beats(tid)
+        except ValueError as exc:
+            return _err(str(exc))
+        except Exception as exc:
+            return _err(f"No se pudo detectar el ritmo: {exc}", 500)
+        return _ok({**res, "template": mgr.tpl_store.public(mgr.tpl_store.templates[tid])})
+
+    async def tpl_preview_start(request):
+        tid = request.match_info["tid"]
+        quick = request.query.get("quick", "1") != "0"
+        eid = request.query.get("eventId") or None
+        try:
+            return _ok(await mgr.start_preview(tid, quick=quick, event_id=eid))
+        except ValueError as exc:
+            return _err(str(exc))
+
+    async def tpl_preview_status(request):
+        return _ok(mgr.preview_status(request.match_info["tid"]))
+
+    async def tpl_preview_video(request):
+        p = mgr.preview_path(request.match_info["tid"])
+        if not p:
+            raise web.HTTPNotFound()
+        return web.FileResponse(p, headers={**_cors(), "Cache-Control": "no-cache"})
+
+    async def sample_get(request):
+        p = mgr.sample_path()
+        if not p:
+            raise web.HTTPNotFound()
+        return web.FileResponse(p, headers={**_cors(), "Cache-Control": "no-cache"})
+
+    async def sample_upload(request):
+        try:
+            filename, data = await _read_file_field(request, MAX_VIDEO)
+        except ValueError as exc:
+            return _err(str(exc), 413)
+        except Exception as exc:
+            return _err(f"Error al recibir video: {exc}")
+        if not data:
+            return _err("Video requerido")
+        p = mgr.set_sample(filename, data)
+        return _ok({"ok": True, "name": p.name})
+
+    async def event_template(request):
+        eid = request.match_info["id"]
+        try:
+            body = await request.json()
+        except Exception:
+            return _err("JSON inválido")
+        e, err = mgr.set_event_template(eid, body.get("templateId"))
+        return _ok(e) if e else _err(err or "Error", 404 if "no encontrado" in (err or "") else 400)
+
+    async def get_extra(request):
+        p = mgr.get_extra_path(request.match_info["id"], request.match_info["jobId"])
+        if not p:
+            raise web.HTTPNotFound()
+        return web.FileResponse(p, headers={**_cors(),
+                                            "Content-Disposition": f'attachment; filename="{p.name}"'})
+
     app = web.Application(client_max_size=MAX_VIDEO + 8 * 1024 * 1024)
     app["cabin360"] = mgr
     app.router.add_route("OPTIONS", "/{path_info:.*}", handle_options)
@@ -254,6 +415,23 @@ def make_cabin360_app(mgr: Cabin360Manager) -> web.Application:
     app.router.add_get(    "/api/360/events/{id}/jobs",               list_jobs)
     app.router.add_get(    "/api/360/jobs/{jobId}",                   get_job)
     app.router.add_get(    "/api/360/events/{id}/videos/{jobId}/thumb", get_thumb)
+    app.router.add_get(    "/api/360/events/{id}/videos/{jobId}/extra", get_extra)
+    app.router.add_put(    "/api/360/events/{id}/template",           event_template)
+    app.router.add_get(    "/api/360/templates",                      tpl_list)
+    app.router.add_post(   "/api/360/templates",                      tpl_create)
+    app.router.add_get(    "/api/360/templates/{tid}",                tpl_get)
+    app.router.add_put(    "/api/360/templates/{tid}",                tpl_update)
+    app.router.add_delete( "/api/360/templates/{tid}",                tpl_delete)
+    app.router.add_post(   "/api/360/templates/{tid}/duplicate",      tpl_duplicate)
+    app.router.add_get(    "/api/360/templates/{tid}/assets/{kind}",  tpl_asset_get)
+    app.router.add_post(   "/api/360/templates/{tid}/assets/{kind}",  tpl_asset_upload)
+    app.router.add_delete( "/api/360/templates/{tid}/assets/{kind}",  tpl_asset_delete)
+    app.router.add_post(   "/api/360/templates/{tid}/beats",          tpl_beats)
+    app.router.add_post(   "/api/360/templates/{tid}/preview",        tpl_preview_start)
+    app.router.add_get(    "/api/360/templates/{tid}/preview/status", tpl_preview_status)
+    app.router.add_get(    "/api/360/templates/{tid}/preview/video",  tpl_preview_video)
+    app.router.add_get(    "/api/360/sample",                         sample_get)
+    app.router.add_post(   "/api/360/sample",                         sample_upload)
     return app
 
 
